@@ -724,9 +724,7 @@ python_ref_db: list[OpInfo] = [
                 dtypes=(torch.float16,),
                 device_type="cuda",
             ),
-            # AssertionError: Reference result was farther from the precise
-            # computation than the torch result was.
-            # See https://github.com/intel/torch-xpu-ops/issues/5271 for more details.
+            # See https://github.com/intel/torch-xpu-ops/issues/5271 for details.
             DecorateInfo(
                 unittest.skip("Skipped!"),
                 "TestCommon",
@@ -744,9 +742,7 @@ python_ref_db: list[OpInfo] = [
                 dtypes=(torch.float16,),
                 device_type="cuda",
             ),
-            # AssertionError: Reference result was farther from the precise
-            # computation than the torch result was.
-            # See https://github.com/intel/torch-xpu-ops/issues/5271 for more details.
+            # See https://github.com/intel/torch-xpu-ops/issues/5271 for details.
             DecorateInfo(
                 unittest.skip("Skipped!"),
                 "TestCommon",
@@ -831,9 +827,7 @@ python_ref_db: list[OpInfo] = [
                 "test_python_ref_executor",
                 device_type="cuda",
             ),
-            # AssertionError: Reference result was farther from the precise
-            # computation than the torch result was.
-            # See https://github.com/intel/torch-xpu-ops/issues/5271 for more details.
+            # See https://github.com/intel/torch-xpu-ops/issues/5271 for details.
             DecorateInfo(
                 unittest.skip("Skipped!"),
                 "TestCommon",
@@ -851,9 +845,7 @@ python_ref_db: list[OpInfo] = [
                 dtypes=(torch.float16,),
                 device_type="cuda",
             ),
-            # AssertionError: Reference result was farther from the precise
-            # computation than the torch result was.
-            # See https://github.com/intel/torch-xpu-ops/issues/5271 for more details.
+            # See https://github.com/intel/torch-xpu-ops/issues/5271 for details.
             DecorateInfo(
                 unittest.skip("Skipped!"),
                 "TestCommon",
