@@ -4001,6 +4001,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         self.block_ptr_id = itertools.count()
         self.block_ptr_to_buffer = dict[str, str]()
         self.helper_functions = HelperFunctions()
+        self.reverse_loop_order = False
         self.pointer_advancements: dict[str, dict[str, list[sympy.Expr]]] = {}
         self._tma_min_block_sizes_by_buffer: dict[str | None, dict[str, int]] = {}
         # (block shape, itemsize) of the descriptors of gfx1250 persistent
@@ -7029,6 +7030,19 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                     self.compute, _result, dtype=_dtype, shape=_shape
                 )
         else:
+            if (
+                strict_reduction_loop
+                or reduction_type in arg_reduction_types
+                or (
+                    config.strict_signed_zero
+                    and reduction_type in ("max", "min", "online_softmax_reduce")
+                    and src_dtype.is_floating_point
+                )
+            ):
+                # Keep forward order when the reduction depends on traversal order
+                # (strict tile accumulation, argmin/argmax tie-breaking, or
+                # signed-zero tie-breaking).
+                self.reverse_loop_order = False
             result_prefix = (
                 cast(Any, result_var)[0]
                 if reduction_type in arg_with_value_reduction_types
@@ -7524,6 +7538,8 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                 raise AssertionError(
                     f"expected reduction_type 'welford_reduce', got {reduction_type!r}"
                 )
+            # welford_reduce checks roffset == 0 for the first iteration.
+            self.reverse_loop_order = False
             self.compute.splice(
                 f"""\
                 {accumulator}_next, {accumulator_m2}_next, {accumulator_weight}_next = triton_helpers.welford_reduce(
@@ -7980,6 +7996,9 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         combine_helper_fn = self._lift_helper(combine_fn, values, dtypes)
         dim = self.triton_tensor_ndim() - self.num_reduction_dims
 
+        if not self.persistent_reduction:
+            # scan is sequential left-to-right and checks roffset > 0.
+            self.reverse_loop_order = False
         for value, dtype in zip(values, dtypes):
             value_dtype = self.cse.generate(
                 self.compute,
@@ -8299,13 +8318,24 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                 )
 
         elif self.inside_reduction and len(loop_trees) > 0:
+            partitioned = self.cooperative_reduction or self.split_as_grid_reduction
+            # Block pointers advance forward from offset 0 via tl.advance(), and
+            # partitioned reductions loop over [rsplit_start, rsplit_end).
+            reverse = (
+                self.reverse_loop_order
+                and not partitioned
+                and not any(
+                    self.pointer_advancements.get(tree.prefix) for tree in loop_trees
+                )
+            )
+            # Alternate loop direction across consecutive reduction passes so
+            # the next pass starts at the end of the buffer still warm in cache.
+            self.reverse_loop_order = not reverse
+
             # Write the loop headers.
             for level, tree in enumerate(loop_trees):
                 with self.body.indent(offset=level):
                     prefix = tree.prefix
-                    partitioned = (
-                        self.cooperative_reduction or self.split_as_grid_reduction
-                    )
                     loop_start = "rsplit_start" if partitioned else "0"
                     loop_end = "rsplit_end" if partitioned else f"{prefix}numel"
                     # Conditionalize pipelining on HIP for Triton due to
@@ -8318,6 +8348,18 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                         f"for {prefix}offset in tl.range({loop_start}, {loop_end}, {prefix.upper()}BLOCK{num_stages}):"
                     )
                 with self.body.indent(offset=level + 1):
+                    if reverse:
+                        # Keep an ascending tl.range(0, numel, BLOCK) so Triton's
+                        # AxisInfoAnalysis preserves BLOCK divisibility for
+                        # vectorized loads/stores (a negative-step tl.range lowers
+                        # with lb=-1, collapsing divisibility to 1) and XPU's
+                        # SPIR-V backend avoids descending loops. Inside the loop,
+                        # numel > 0 holds so (numel - 1) // BLOCK * BLOCK is
+                        # non-negative and avoids int32 overflow.
+                        block = f"{prefix.upper()}BLOCK"
+                        self.body.writeline(
+                            f"{prefix}offset = ({prefix}numel - 1) // {block} * {block} - {prefix}offset"
+                        )
                     self.iteration_ranges_codegen_header(tree, self.body)
 
             # The innermost loop performs the reduction.

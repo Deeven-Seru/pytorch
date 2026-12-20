@@ -3051,6 +3051,182 @@ def helper(x):
                 2 if cooperative_reduction else 1,
             )
 
+    @staticmethod
+    def _extract_loop_directions(code: str, prefix: str = "r0_") -> list[str]:
+        b = f"{prefix.upper()}BLOCK"
+        fwd = f"for {prefix}offset in tl.range(0, {prefix}numel, {b}"
+        part = f"for {prefix}offset in tl.range(rsplit_start, rsplit_end, {b}"
+        rev = f"{prefix}offset = ({prefix}numel - 1) // {b} * {b} - {prefix}offset"
+        lines = [line.strip() for line in code.splitlines()]
+        directions = []
+        for idx, line in enumerate(lines):
+            if line.startswith(part):
+                directions.append("partitioned")
+            elif line.startswith(fwd):
+                is_rev = idx + 1 < len(lines) and lines[idx + 1] == rev
+                directions.append("reverse" if is_rev else "forward")
+        return directions
+
+    def test_alternating_reduction_loop_order(self):
+        dirs = self._extract_loop_directions
+        sym_int = sympy.Integer
+
+        def make_kernel(tiling=None, cooperative=False):
+            tiling = tiling or {"x": sym_int(64), "r0_": sym_int(128)}
+            rnumel = sympy.Mul(*(v for k, v in tiling.items() if k.startswith("r")))
+            return TritonKernel(
+                tiling,
+                features=SIMDKernelFeatures([], tiling["x"], rnumel),
+                override_persistent_reduction=False,
+                override_cooperative_reduction=cooperative,
+            )
+
+        def run_passes(k, count=2, expr="r0_index"):
+            with k:
+                for i in range(count):
+                    k.compute.writeline(f"tmp_p_{i} = {expr}")
+                    k.codegen_body()
+            return k.body.getvalue()
+
+        def new_val(k):
+            return k.cse.newvar(dtype=torch.float32, shape=("XBLOCK", "R0_BLOCK"))
+
+        def reduce(k, rtype):
+            k.reduction(torch.float32, torch.float32, rtype, new_val(k))
+
+        def pass1_ctx(k, mode):
+            if mode == "strict":
+                return patch.object(k, "_strict_reduction_rblock", return_value=64)
+            if mode == "signed_zero":
+                return inductor_config.patch(strict_signed_zero=True)
+            return contextlib.nullcontext()
+
+        with self._graph.set_current_device(torch.device("cpu")):
+            # 3-pass 1D alternates fwd -> rev -> fwd using ascending tl.range;
+            # 2D alternates r0_ and r1_ in sync.
+            body_1d = run_passes(make_kernel(), count=3)
+            self.assertEqual(dirs(body_1d), ["forward", "reverse", "forward"])
+            self.assertNotIn("-R0_BLOCK", body_1d)
+            body_2d = run_passes(
+                make_kernel(
+                    {"x": sym_int(64), "r0_": sym_int(128), "r1_": sym_int(64)}
+                ),
+                expr="r0_index + r1_index",
+            )
+            for p in ("r0_", "r1_"):
+                self.assertEqual(dirs(body_2d, p), ["forward", "reverse"])
+
+            # Pass 0 welford_reduce stays forward while Pass 1 pointwise reverses.
+            k_ln = make_kernel()
+            with k_ln:
+                reduce(k_ln, "welford_reduce")
+                k_ln.codegen_body()
+                k_ln.compute.writeline("tmp_norm = r0_index")
+                k_ln.codegen_body()
+            self.assertEqual(dirs(k_ln.body.getvalue()), ["forward", "reverse"])
+
+            # Order-dependent ops on Pass 1 stay forward, then Pass 2 reverses.
+            for name, rtype, mode in (
+                ("welford_reduce", "welford_reduce", None),
+                ("argmax", "argmax", None),
+                ("scan", "scan", None),
+                ("strict_reduction", "sum", "strict"),
+                ("strict_signed_zero_max", "max", "signed_zero"),
+                ("strict_sz_online_softmax", "online_softmax_reduce", "signed_zero"),
+            ):
+                with self.subTest(case=name):
+                    k = make_kernel()
+                    with k:
+                        reduce(k, "sum")
+                        k.codegen_body()
+                        with pass1_ctx(k, mode):
+                            if rtype == "scan":
+                                k.scan(
+                                    (torch.float32,),
+                                    lambda a, b: (ops.add(a[0], b[0]),),
+                                    (new_val(k),),
+                                )
+                            else:
+                                reduce(k, rtype)
+                        k.codegen_body()
+                        k.compute.writeline("tmp_out = r0_index")
+                        k.codegen_body()
+                    self.assertEqual(
+                        dirs(k.body.getvalue()), ["forward", "forward", "reverse"]
+                    )
+
+            # Block-pointer advancements and cooperative reductions stay forward.
+            k_bp = make_kernel()
+            k_bp.block_ptr_to_buffer["block_ptr0"] = "buf0"
+            k_bp.pointer_advancements["r0_"] = {
+                "block_ptr0": [sym_int(0), sympy.Symbol("R0_BLOCK")]
+            }
+            self.assertEqual(dirs(run_passes(k_bp)), ["forward", "forward"])
+            self.assertEqual(
+                dirs(run_passes(make_kernel(cooperative=True))),
+                ["partitioned", "partitioned"],
+            )
+
+        # XPU uses ascending tl.range too, so alternating works without negative steps.
+        with self._graph.set_current_device(torch.device("xpu")):
+            body_xpu = run_passes(make_kernel())
+            self.assertEqual(dirs(body_xpu), ["forward", "reverse"])
+            self.assertNotIn("-R0_BLOCK", body_xpu)
+
+    @unittest.skipUnless(HAS_GPU_AND_TRITON, "requires GPU and Triton")
+    @inductor_config.patch(
+        {
+            "triton.persistent_reductions": False,
+            "split_reductions": False,
+            "triton.cooperative_reductions": False,
+            "force_disable_caches": True,
+        }
+    )
+    def test_alternating_reduction_loop_order_gpu(self):
+        dirs = self._extract_loop_directions
+        x = torch.randn(16, 4103, device=GPU_TYPE)
+
+        for online, cols, expected in (
+            (True, 4103, ["forward", "reverse"]),
+            (False, 4096, ["forward", "reverse", "forward"]),
+        ):
+            torch._dynamo.reset()
+            inp = x if cols == 4103 else torch.randn(16, cols, device=GPU_TYPE)
+            with inductor_config.patch(online_softmax=online):
+                out, (code,) = run_and_get_code(
+                    torch.compile(lambda t: torch.softmax(t, dim=-1)), inp
+                )
+            self.assertEqual(out, torch.softmax(inp, dim=-1), atol=1e-5, rtol=1e-5)
+            self.assertEqual(dirs(code), expected)
+
+        torch._dynamo.reset()
+        out, (code,) = run_and_get_code(
+            torch.compile(lambda t: torch.nn.functional.layer_norm(t, (4103,))), x
+        )
+        self.assertEqual(
+            out, torch.nn.functional.layer_norm(x, (4103,)), atol=1e-4, rtol=1e-4
+        )
+        self.assertIn("triton_helpers.welford_reduce", code)
+        self.assertEqual(dirs(code), ["forward", "reverse"])
+
+        # Dynamic symbolic r0_numel including runtime r0_numel == 0.
+        torch._dynamo.reset()
+
+        def dynamic_softmax(t):
+            return torch.softmax(t[:, 2:], dim=-1)
+
+        with inductor_config.patch(online_softmax=True):
+            compiled_dyn = torch.compile(dynamic_softmax, dynamic=True, fullgraph=True)
+            x_dyn = torch.randn(16, 4105, device=GPU_TYPE)
+            out_dyn, (code_dyn,) = run_and_get_code(compiled_dyn, x_dyn)
+            self.assertEqual(out_dyn, dynamic_softmax(x_dyn), atol=1e-5, rtol=1e-5)
+            self.assertEqual(dirs(code_dyn), ["forward", "reverse"])
+            for cols in (4098, 2):
+                t = torch.randn(16, cols, device=GPU_TYPE)
+                self.assertEqual(
+                    compiled_dyn(t), dynamic_softmax(t), atol=1e-5, rtol=1e-5
+                )
+
 
 if __name__ == "__main__":
     from torch._inductor.test_case import run_tests
