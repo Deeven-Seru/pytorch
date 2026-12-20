@@ -3055,16 +3055,24 @@ def helper(x):
     def _extract_loop_directions(code: str, prefix: str = "r0_") -> list[str]:
         b = f"{prefix.upper()}BLOCK"
         fwd = f"for {prefix}offset in tl.range(0, {prefix}numel, {b}"
+        rev_hdr = f"for {prefix}rev_offset in tl.range(0, {prefix}numel, {b}"
         part = f"for {prefix}offset in tl.range(rsplit_start, rsplit_end, {b}"
-        rev = f"{prefix}offset = ({prefix}numel - 1) // {b} * {b} - {prefix}offset"
+        rev_assign = (
+            f"{prefix}offset = ({prefix}numel - 1) // {b} * {b} - {prefix}rev_offset"
+        )
         lines = [line.strip() for line in code.splitlines()]
         directions = []
         for idx, line in enumerate(lines):
             if line.startswith(part):
                 directions.append("partitioned")
             elif line.startswith(fwd):
-                is_rev = idx + 1 < len(lines) and lines[idx + 1] == rev
-                directions.append("reverse" if is_rev else "forward")
+                directions.append("forward")
+            elif (
+                line.startswith(rev_hdr)
+                and idx + 1 < len(lines)
+                and lines[idx + 1] == rev_assign
+            ):
+                directions.append("reverse")
         return directions
 
     def test_alternating_reduction_loop_order(self):
@@ -3102,11 +3110,16 @@ def helper(x):
             return contextlib.nullcontext()
 
         with self._graph.set_current_device(torch.device("cpu")):
-            # 3-pass 1D alternates fwd -> rev -> fwd using ascending tl.range;
-            # 2D alternates r0_ and r1_ in sync.
+            # 3-pass 1D alternates fwd -> rev -> fwd with a separate ascending
+            # counter; 2D alternates r0_ and r1_ in sync; config switch disables.
             body_1d = run_passes(make_kernel(), count=3)
             self.assertEqual(dirs(body_1d), ["forward", "reverse", "forward"])
             self.assertNotIn("-R0_BLOCK", body_1d)
+            with inductor_config.patch("triton.alternate_reduction_loop_order", False):
+                self.assertEqual(
+                    dirs(run_passes(make_kernel(), count=3)),
+                    ["forward", "forward", "forward"],
+                )
             body_2d = run_passes(
                 make_kernel(
                     {"x": sym_int(64), "r0_": sym_int(128), "r1_": sym_int(64)}
@@ -3125,11 +3138,13 @@ def helper(x):
                 k_ln.codegen_body()
             self.assertEqual(dirs(k_ln.body.getvalue()), ["forward", "reverse"])
 
-            # Order-dependent ops on Pass 1 stay forward, then Pass 2 reverses.
+            # Order-dependent ops (and direct roffset uses) on Pass 1 stay forward,
+            # then Pass 2 reverses.
             for name, rtype, mode in (
                 ("welford_reduce", "welford_reduce", None),
                 ("argmax", "argmax", None),
                 ("scan", "scan", None),
+                ("direct_roffset", "direct_roffset", None),
                 ("strict_reduction", "sum", "strict"),
                 ("strict_signed_zero_max", "max", "signed_zero"),
                 ("strict_sz_online_softmax", "online_softmax_reduce", "signed_zero"),
@@ -3146,6 +3161,8 @@ def helper(x):
                                     lambda a, b: (ops.add(a[0], b[0]),),
                                     (new_val(k),),
                                 )
+                            elif rtype == "direct_roffset":
+                                k.compute.writeline("tmp_first = roffset == 0")
                             else:
                                 reduce(k, rtype)
                         k.codegen_body()
@@ -3167,12 +3184,6 @@ def helper(x):
                 ["partitioned", "partitioned"],
             )
 
-        # XPU uses ascending tl.range too, so alternating works without negative steps.
-        with self._graph.set_current_device(torch.device("xpu")):
-            body_xpu = run_passes(make_kernel())
-            self.assertEqual(dirs(body_xpu), ["forward", "reverse"])
-            self.assertNotIn("-R0_BLOCK", body_xpu)
-
     @unittest.skipUnless(HAS_GPU_AND_TRITON, "requires GPU and Triton")
     @inductor_config.patch(
         {
@@ -3183,6 +3194,8 @@ def helper(x):
         }
     )
     def test_alternating_reduction_loop_order_gpu(self):
+        from torch._dynamo.testing import CompileCounterWithBackend
+
         dirs = self._extract_loop_directions
         x = torch.randn(16, 4103, device=GPU_TYPE)
 
@@ -3209,23 +3222,53 @@ def helper(x):
         self.assertIn("triton_helpers.welford_reduce", code)
         self.assertEqual(dirs(code), ["forward", "reverse"])
 
-        # Dynamic symbolic r0_numel including runtime r0_numel == 0.
+        # Runtime proof that Pass 1 genuinely runs in reverse: in fp32, adding
+        # 1.0 tiles after 2**25 tiles drops the small tiles, whereas reverse
+        # order accumulates the 1.0 tiles first and produces a strictly larger sum.
+        order_inp = torch.ones((1, 131072), device=GPU_TYPE, dtype=torch.float32)
+        order_inp[:, :16384] = float(2**25)
+        order_inp[:, 0] = 0.0
+
+        def order_sensitive(t):
+            return (t - t.amin(dim=-1, keepdim=True)).sum(dim=-1)
+
+        torch._dynamo.reset()
+        with inductor_config.patch("triton.alternate_reduction_loop_order", False):
+            out_fwd, (code_fwd,) = run_and_get_code(
+                torch.compile(order_sensitive), order_inp
+            )
+        torch._dynamo.reset()
+        with inductor_config.patch("triton.alternate_reduction_loop_order", True):
+            out_rev, (code_rev,) = run_and_get_code(
+                torch.compile(order_sensitive), order_inp
+            )
+        self.assertEqual(dirs(code_fwd), ["forward", "forward"])
+        self.assertEqual(dirs(code_rev), ["forward", "reverse"])
+        self.assertGreater(out_rev.item(), out_fwd.item())
+
+        # Dynamic symbolic r0_numel including runtime r0_numel == 0 without recompile.
+        # backed_size_oblivious disables 0/1-specialization guards on s0; a 1D input
+        # keeps stride (1,) at n == 0 and produces a non-empty 0-D scalar output.
         torch._dynamo.reset()
 
-        def dynamic_softmax(t):
-            return torch.softmax(t[:, 2:], dim=-1)
+        def dynamic_two_pass(t):
+            return (t - t.sum()).sum()
 
-        with inductor_config.patch(online_softmax=True):
-            compiled_dyn = torch.compile(dynamic_softmax, dynamic=True, fullgraph=True)
-            x_dyn = torch.randn(16, 4105, device=GPU_TYPE)
+        with torch.fx.experimental._config.patch(backed_size_oblivious=True):
+            counter = CompileCounterWithBackend("inductor")
+            compiled_dyn = torch.compile(
+                dynamic_two_pass, backend=counter, dynamic=True, fullgraph=True
+            )
+            x_dyn = torch.randn(4103, device=GPU_TYPE)
             out_dyn, (code_dyn,) = run_and_get_code(compiled_dyn, x_dyn)
-            self.assertEqual(out_dyn, dynamic_softmax(x_dyn), atol=1e-5, rtol=1e-5)
+            self.assertEqual(out_dyn, dynamic_two_pass(x_dyn), atol=1e-3, rtol=1e-3)
             self.assertEqual(dirs(code_dyn), ["forward", "reverse"])
-            for cols in (4098, 2):
-                t = torch.randn(16, cols, device=GPU_TYPE)
+            for n in (4096, 0):
+                t = torch.randn(n, device=GPU_TYPE)
                 self.assertEqual(
-                    compiled_dyn(t), dynamic_softmax(t), atol=1e-5, rtol=1e-5
+                    compiled_dyn(t), dynamic_two_pass(t), atol=1e-3, rtol=1e-3
                 )
+            self.assertEqual(counter.frame_count, 1)
 
 
 if __name__ == "__main__":

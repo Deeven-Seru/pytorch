@@ -3934,6 +3934,42 @@ ARG_REDUCTION_TYPES = (
 )
 PLAIN_REDUCTION_TYPES = ("sum", "prod", "max", "min", "xor_sum")
 
+# Note [Alternating reduction loop order]
+# Consecutive looped passes over the same reduction buffer alternate traversal
+# direction (forward -> reverse -> forward) so pass N+1 starts at the cache-warm
+# end of pass N. Two separate bits track this state on TritonKernel:
+#   - `_next_loop_reversed`: alternation parity for the next flushed pass.
+#   - `_current_loop_order_dependent`: whether an op emitted into the *current*
+#     pending pass requires forward order (reset after each codegen_body()).
+#
+# Eligibility is opt-in so unknown/future reduction types or order-dependent
+# emitters fail safe to forward order: pure pointwise passes and reductions in
+# `REVERSIBLE_REDUCTION_TYPES` (excluding strict tile-ordered reductions and
+# floating-point signed-zero tie-breaking) are eligible, provided the pass does
+# not reference `roffset` directly (e.g. `roffset == 0` / `roffset > 0`), uses
+# no forward-advancing block pointers (`pointer_advancements`), and is not a
+# partitioned (`cooperative_reduction` / `split_as_grid_reduction`) loop.
+#
+# Reversed passes iterate with a separate ascending counter
+# `for {prefix}rev_offset in tl.range(0, {prefix}numel, {block}):` and derive
+# `{prefix}offset = ({prefix}numel - 1) // {block} * {block} - {prefix}rev_offset`.
+# Keeping an ascending `tl.range(0, numel, BLOCK)` preserves Triton
+# AxisInfoAnalysis BLOCK divisibility for 128-bit vectorized loads/stores
+# (negative-step tl.range lowers with lb=-1, collapsing divisibility to 1),
+# avoids XPU SPIR-V descending-loop issues, executes 0 iterations at numel == 0,
+# and guarantees numel > 0 inside the loop so `(numel - 1) // BLOCK * BLOCK`
+# is non-negative without int32 overflow.
+REVERSIBLE_REDUCTION_TYPES = frozenset(
+    {
+        *PLAIN_REDUCTION_TYPES,
+        "any",
+        "fmax",
+        "dot",
+        "online_softmax_reduce",
+        "welford_combine",
+    }
+)
+
 
 def _max_autotune_reduction() -> bool:
     if config.max_autotune_reduction is not None:
@@ -4001,7 +4037,9 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         self.block_ptr_id = itertools.count()
         self.block_ptr_to_buffer = dict[str, str]()
         self.helper_functions = HelperFunctions()
-        self.reverse_loop_order = False
+        # See Note [Alternating reduction loop order]
+        self._next_loop_reversed = False
+        self._current_loop_order_dependent = False
         self.pointer_advancements: dict[str, dict[str, list[sympy.Expr]]] = {}
         self._tma_min_block_sizes_by_buffer: dict[str | None, dict[str, int]] = {}
         # (block shape, itemsize) of the descriptors of gfx1250 persistent
@@ -7030,19 +7068,18 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                     self.compute, _result, dtype=_dtype, shape=_shape
                 )
         else:
-            if (
-                strict_reduction_loop
-                or reduction_type in arg_reduction_types
-                or (
+            # See Note [Alternating reduction loop order]
+            is_reversible = (
+                reduction_type in REVERSIBLE_REDUCTION_TYPES
+                and not strict_reduction_loop
+                and not (
                     config.strict_signed_zero
                     and reduction_type in ("max", "min", "online_softmax_reduce")
                     and src_dtype.is_floating_point
                 )
-            ):
-                # Keep forward order when the reduction depends on traversal order
-                # (strict tile accumulation, argmin/argmax tie-breaking, or
-                # signed-zero tie-breaking).
-                self.reverse_loop_order = False
+            )
+            if not is_reversible:
+                self._current_loop_order_dependent = True
             result_prefix = (
                 cast(Any, result_var)[0]
                 if reduction_type in arg_with_value_reduction_types
@@ -7539,7 +7576,8 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                     f"expected reduction_type 'welford_reduce', got {reduction_type!r}"
                 )
             # welford_reduce checks roffset == 0 for the first iteration.
-            self.reverse_loop_order = False
+            # See Note [Alternating reduction loop order]
+            self._current_loop_order_dependent = True
             self.compute.splice(
                 f"""\
                 {accumulator}_next, {accumulator_m2}_next, {accumulator_weight}_next = triton_helpers.welford_reduce(
@@ -7998,7 +8036,8 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
 
         if not self.persistent_reduction:
             # scan is sequential left-to-right and checks roffset > 0.
-            self.reverse_loop_order = False
+            # See Note [Alternating reduction loop order]
+            self._current_loop_order_dependent = True
         for value, dtype in zip(values, dtypes):
             value_dtype = self.cse.generate(
                 self.compute,
@@ -8204,6 +8243,24 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         self.prologue.clear()
         self.prologue_cache.clear()
 
+    def _can_reverse_current_loop(
+        self,
+        loop_trees: list[IterationRangesRoot],
+        partitioned: bool,
+    ) -> bool:
+        # See Note [Alternating reduction loop order]
+        if (
+            not config.triton.alternate_reduction_loop_order
+            or self._current_loop_order_dependent
+            or partitioned
+            or any(self.pointer_advancements.get(tree.prefix) for tree in loop_trees)
+        ):
+            return False
+        return not any(
+            "roffset" in buf.getvalue()
+            for buf in (self.indexing_code, self.loads, self.compute, self.stores)
+        )
+
     def codegen_body(self):
         """
         Concat output code from index_code, loads, compute, stores,
@@ -8319,23 +8376,18 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
 
         elif self.inside_reduction and len(loop_trees) > 0:
             partitioned = self.cooperative_reduction or self.split_as_grid_reduction
-            # Block pointers advance forward from offset 0 via tl.advance(), and
-            # partitioned reductions loop over [rsplit_start, rsplit_end).
-            reverse = (
-                self.reverse_loop_order
-                and not partitioned
-                and not any(
-                    self.pointer_advancements.get(tree.prefix) for tree in loop_trees
-                )
+            # See Note [Alternating reduction loop order]
+            reverse = self._next_loop_reversed and self._can_reverse_current_loop(
+                loop_trees, partitioned
             )
-            # Alternate loop direction across consecutive reduction passes so
-            # the next pass starts at the end of the buffer still warm in cache.
-            self.reverse_loop_order = not reverse
+            self._next_loop_reversed = not reverse
 
             # Write the loop headers.
             for level, tree in enumerate(loop_trees):
                 with self.body.indent(offset=level):
                     prefix = tree.prefix
+                    block = f"{prefix.upper()}BLOCK"
+                    loop_var = f"{prefix}rev_offset" if reverse else f"{prefix}offset"
                     loop_start = "rsplit_start" if partitioned else "0"
                     loop_end = "rsplit_end" if partitioned else f"{prefix}numel"
                     # Conditionalize pipelining on HIP for Triton due to
@@ -8345,20 +8397,12 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                     else:
                         num_stages = ""
                     self.body.writeline(
-                        f"for {prefix}offset in tl.range({loop_start}, {loop_end}, {prefix.upper()}BLOCK{num_stages}):"
+                        f"for {loop_var} in tl.range({loop_start}, {loop_end}, {block}{num_stages}):"
                     )
                 with self.body.indent(offset=level + 1):
                     if reverse:
-                        # Keep an ascending tl.range(0, numel, BLOCK) so Triton's
-                        # AxisInfoAnalysis preserves BLOCK divisibility for
-                        # vectorized loads/stores (a negative-step tl.range lowers
-                        # with lb=-1, collapsing divisibility to 1) and XPU's
-                        # SPIR-V backend avoids descending loops. Inside the loop,
-                        # numel > 0 holds so (numel - 1) // BLOCK * BLOCK is
-                        # non-negative and avoids int32 overflow.
-                        block = f"{prefix.upper()}BLOCK"
                         self.body.writeline(
-                            f"{prefix}offset = ({prefix}numel - 1) // {block} * {block} - {prefix}offset"
+                            f"{prefix}offset = ({prefix}numel - 1) // {block} * {block} - {loop_var}"
                         )
                     self.iteration_ranges_codegen_header(tree, self.body)
 
@@ -8439,6 +8483,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         self.stores.clear()
         self.post_loop_combine.clear()
         self.post_loop_store.clear()
+        self._current_loop_order_dependent = False
 
     def kernel_benchmark_extra_args(self) -> list[str]:
         args = []

@@ -110,7 +110,7 @@ class TestBase(TestCase):
         self.assertEqual(actual, expected, atol=1e-2, rtol=1e-2)
         self.check_fusion()
         FileCheck().check_count(
-            "for r0_offset in tl.range", expected_passes, exactly=True
+            "in tl.range(0, r0_numel, R0_BLOCK", expected_passes, exactly=True
         ).run("\n".join(sources))
 
     def check_fusion(self, expected_kernels=1):

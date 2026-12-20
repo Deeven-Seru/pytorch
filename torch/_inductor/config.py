@@ -2784,6 +2784,13 @@ class triton:
         os.environ.get("TORCHINDUCTOR_SCALAR_ACCUMULATORS", "1") == "1"
     )
 
+    # Alternate reduction loop traversal order across consecutive looped passes
+    # in a fused Triton kernel so pass N+1 starts at the end of the buffer still
+    # warm in cache. Changes floating-point accumulation order on odd passes.
+    alternate_reduction_loop_order: bool = (
+        os.environ.get("TORCHINDUCTOR_ALTERNATE_REDUCTION_LOOP_ORDER", "1") == "1"
+    )
+
     # Generate code using the tl.make_block_ptr() API for loads/stores. Block
     # pointers were removed from the Triton frontend in triton-lang/triton#10833,
     # so this flag is honored only where the installed Triton still provides the
