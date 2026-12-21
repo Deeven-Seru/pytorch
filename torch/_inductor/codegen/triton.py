@@ -3960,14 +3960,14 @@ PLAIN_REDUCTION_TYPES = ("sum", "prod", "max", "min", "xor_sum")
 # and guarantees numel > 0 inside the loop so `(numel - 1) // BLOCK * BLOCK`
 # is non-negative without int32 overflow.
 REVERSIBLE_REDUCTION_TYPES = frozenset(
-    {
+    [
         *PLAIN_REDUCTION_TYPES,
         "any",
         "fmax",
         "dot",
         "online_softmax_reduce",
         "welford_combine",
-    }
+    ]
 )
 
 
@@ -8375,7 +8375,9 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                 )
 
         elif self.inside_reduction and len(loop_trees) > 0:
-            partitioned = self.cooperative_reduction or self.split_as_grid_reduction
+            partitioned = bool(
+                self.cooperative_reduction or self.split_as_grid_reduction
+            )
             # See Note [Alternating reduction loop order]
             reverse = self._next_loop_reversed and self._can_reverse_current_loop(
                 loop_trees, partitioned
