@@ -1,10 +1,7 @@
 # Owner(s): ["module: PrivateUse1"]
 
-<<<<<<< HEAD
 import os
-=======
 import builtins
->>>>>>> 1ae6d81848a ([dynamo] Compile privateuse1 stream/synchronize/exchange_device calls)
 
 import torch
 import torch._dynamo
@@ -252,7 +249,6 @@ class TestDeviceInterface(TestCase):
         self.assertGreater(iface.device_count(), 0)
 
 
-<<<<<<< HEAD
 class TestInductorRegistration(TestCase):
     def setUp(self):
         super().setUp()
@@ -333,7 +329,7 @@ class TestInductorCompile(TestCase):
         x = torch.randn(4, device="openreg")
         result = fn(x)
         self.assertEqual(result.device.type, "openreg")
-=======
+
 class TestPrivateUse1Routing(TestCase):
     def test_stream_synchronize_exchange_routing(self):
         # current_stream/synchronize are traced without calling the backend's
@@ -607,8 +603,6 @@ class TestPrivateUse1Routing(TestCase):
         finally:
             torch.openreg.set_device = orig_set_device
             TorchInGraphFunctionVariable._get_handlers.cache_clear()
->>>>>>> 1ae6d81848a ([dynamo] Compile privateuse1 stream/synchronize/exchange_device calls)
-
 
 if __name__ == "__main__":
     run_tests()
