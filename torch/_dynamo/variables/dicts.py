@@ -50,6 +50,7 @@ from ..guards import GuardBuilder, install_guard, strip_local_scope
 from ..source import (
     AttrSource,
     DictGetItemSource,
+    DictSnapshotKeySource,
     is_constant_source,
     is_from_local_source,
     TypeDictSource,
@@ -62,6 +63,7 @@ from ..utils import (
     dict_keys,
     dict_values,
     istype,
+    lazily_unpack,
     tracked_repr,
     unpack_iterable,
 )
@@ -1739,12 +1741,13 @@ class FrozenDictVariable(VariableTracker):
         if tx.output.frozendict_members is None:
             tx.output.frozendict_members = set()
         for key, value in items.items():
+            value = value.unwrap()
             self.check_tensor_alias(tx, value)
             for vt in (key.vt, value):
                 tx.output.frozendict_members.add(vt.source or vt)
             # Mutable children can alias other inputs. A later call may change
             # that aliasing without changing the mapping's keys.
-            if type(value) is variables.LazyVariableTracker and not value.is_realized():
+            if type(value) is variables.LazyVariableTracker:
                 kind = value.peek_type()
                 if (
                     kind is torch.Tensor
@@ -1818,6 +1821,90 @@ class FrozenDictVariable(VariableTracker):
         ):
             FrozenDictVariable.unsupported("frozendict key")
 
+    @classmethod
+    def snapshot_items(
+        cls, tx: "InstructionTranslatorBase", mapping: ConstDictVariable
+    ) -> dict[HashableTracker, VariableTracker]:
+        for key in mapping.items:
+            cls.check_key(key.vt)
+        source = mapping.source
+        if not source or is_constant_source(source):
+            return mapping.items
+        if tx.output.side_effects.is_modified(mapping):
+            cls.unsupported("modified dictionary")
+        # Equal keys in a subsequent input can be distinct objects.
+        mapping.install_dict_order_guard(tx)
+        return {
+            HashableTracker(
+                key.vt.clone(source=DictSnapshotKeySource(source, i))
+            ): value
+            for i, (key, value) in enumerate(mapping.items.items())
+        }
+
+    @classmethod
+    def construct(
+        cls,
+        tx: "InstructionTranslatorBase",
+        args: list[VariableTracker],
+        kwargs: dict[str, VariableTracker],
+    ) -> "FrozenDictVariable":
+        check_positional(tx, "frozendict", len(args), 0, 1)
+        storage = ConstDictVariable({}, mutation_type=ValueMutationNew())
+        if args:
+            other = args[0].realize()
+            sequences = (variables.ListVariable, variables.TupleVariable)
+            iterators = (
+                variables.ListIteratorVariable,
+                variables.TupleIteratorVariable,
+            )
+            if isinstance(other, FrozenDictVariable):
+                if not kwargs:
+                    return other
+                storage.items.update(other.items)
+            elif type(other) is ConstDictVariable or (
+                type(other) is OrderedDictVariable and other.source is None
+            ):
+                storage.items.update(cls.snapshot_items(tx, other))
+            elif istype(other, sequences) or (
+                isinstance(other, variables.ZipVariable)
+                and all(istype(it, iterators) for it in other.iterable.items)
+            ):
+                # Validate each key before a strict zip can raise on a later pair.
+                for pair in lazily_unpack(tx, other):
+                    pair = pair.realize()
+                    if not istype(pair, sequences) or len(pair.items) != 2:
+                        cls.unsupported("frozendict pair")
+                    key, value = pair.items
+                    cls.check_key(key)
+                    storage.items[HashableTracker(key)] = value
+            else:
+                cls.unsupported("frozendict iterable")
+        storage.dict_update(tx, [], kwargs)
+        cls.check_key_sources(tx, storage.items)
+        return cls(tx, storage.items)
+
+    @classmethod
+    def check_key_sources(
+        cls,
+        tx: "InstructionTranslatorBase",
+        items: dict[HashableTracker, VariableTracker],
+    ) -> None:
+        # Copies retain the input's key trackers but lose the dictionary source
+        # needed to reconstruct those keys. Local literal keys are safe.
+        local_keys = {key.vt for key in items if key.vt.source is None}
+        if tx.output.untracked_keyword_ids and any(
+            id(key.as_python_constant()) in tx.output.untracked_keyword_ids
+            for key in local_keys
+        ):
+            cls.unsupported("keyword names without a runtime key source")
+        if local_keys and any(
+            issubclass(type(d), ConstDictVariable)
+            and d.source
+            and not local_keys.isdisjoint(cast(ConstDictVariable, d).original_items)
+            for d in tx.output.side_effects.id_to_variable.values()
+        ):
+            cls.unsupported("copied input dictionary keys")
+
     def python_type(self) -> type:
         return cast(type, self._cpython_type)
 
@@ -1834,6 +1921,17 @@ class FrozenDictVariable(VariableTracker):
             args=[f"'frozendict' object has no attribute '{name}'"],
             kwargs={"name": ConstantVariable.create(name), "obj": self},
         )
+
+    def reconstruct(self, codegen: "PyCodegen") -> None:
+        name = codegen.tx.output.install_global_by_id(
+            "__frozendict", self.python_type()
+        )
+        codegen.extend_output(codegen.load_function_name(name, push_null=True))
+        for key, value in self.items.items():
+            codegen(key.vt)
+            codegen(value)
+        codegen.append_output(create_instruction("BUILD_MAP", arg=len(self.items)))
+        codegen.extend_output(create_call_function(1, False))
 
     def unpack_var_sequence(
         self, tx: "InstructionTranslatorBase"
@@ -1886,7 +1984,7 @@ class FrozenDictVariable(VariableTracker):
     tp_methods = {
         "__contains__": Method.from_slot(sq_contains_impl),
         "__getitem__": Method.from_slot(mp_subscript_impl),
-        "copy": Method(lambda self, *_: self.unsupported("copy")),
+        "copy": Method(lambda self, *_: self),
         "get": Method(get),
         "keys": Method(lambda self, *_: self.unsupported("keys")),
         "values": Method(lambda self, *_: self.unsupported("values")),
