@@ -1,6 +1,7 @@
 """Build this worktree on Modal to run commands, tests, or a scheduling benchmark."""
 
 import argparse
+import contextlib
 import fcntl
 import json
 import os
@@ -21,6 +22,7 @@ from tools.ramjet import (
     stress,
     sync,
     test,
+    times,
 )
 from tools.ramjet.logger import detail_level, LEVEL_NAMES, log, setup_logger
 
@@ -348,9 +350,10 @@ def main() -> int:
                 max_containers=options.max_containers,
                 no_periodic=options.no_periodic,
             )
-        finally:  # also on Ctrl-C, of the shards that were back
-            if made.timings and made.timings.seen:
-                made.timings.save()
+        finally:  # also on Ctrl-C, of the test files that were done
+            if (timings := made.timings) and (full := timings.full(made.verdicts)):
+                with contextlib.suppress(KeyboardInterrupt):  # it ends the save alone
+                    times.save(timings.machine, timings.settings, full)
     # The warm runner of this size
     gpu, cpu, memory = resources
     saved = ramjet_dir / f"runner-{gpu or 'no-gpu'}-{cpu}-{memory}.json"

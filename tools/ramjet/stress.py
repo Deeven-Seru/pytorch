@@ -140,7 +140,7 @@ class Machine:
             log.error("stress could not measure container usage")
             return False
         counts = row["outcomes"]
-        measured = sum(len(tests) for _, tests in timings.seen.values())
+        measured = sum(map(len, timings.seen.values()))
         if not counts["passed"] or measured != counts["passed"] + counts["skipped"]:
             log.error("stress needs one timing per passed or skipped test")
             return False

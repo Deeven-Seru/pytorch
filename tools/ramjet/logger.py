@@ -100,6 +100,8 @@ def setup_logger() -> None:
     log.addHandler(_HANDLER)
     log.setLevel(logging.INFO)
     log.propagate = False
+    # On an early exit it prints every call to Modal that is still under way
+    logging.getLogger("asyncio").setLevel(logging.CRITICAL)
 
 
 def terminal() -> TextIO | None:

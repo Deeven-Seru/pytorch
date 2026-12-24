@@ -11,6 +11,7 @@ import json
 import logging
 import math
 import queue as stdlib_queue
+import re
 import shlex
 import statistics
 import sys
@@ -118,7 +119,7 @@ BIG_FILE_TESTS = 2048
 CI_RATIO = 2
 MIN_FILE_SAMPLES = 5
 # Pytest flags that can filter or deselect tests, requiring collection
-_FILTER_SHORT = ("-k", "-m", "-p")
+_FILTER_SHORT = re.compile("-[vqsxl]*[kmp]")  # by itself or as in -vk
 _FILTER_LONG = (
     "--deselect",
     "--lf",
@@ -368,9 +369,8 @@ def _has_flag(pytest_args: Sequence[str], flag: str) -> bool:
 
 def filters_tests(pytest_args: list[str]) -> bool:
     """Whether pytest_args contains flags that can filter or deselect tests."""
-    for arg in pytest_args:
-        if arg.startswith(_FILTER_SHORT) and not arg.startswith("--"):
-            return True
+    if any(map(_FILTER_SHORT.match, pytest_args)):
+        return True
     return any(_has_flag(pytest_args, flag) for flag in _FILTER_LONG)
 
 
@@ -577,36 +577,29 @@ class RunTimes:
     """The workspace's times of tests on this kind of machine, and those of this run."""
 
     machine: str
-    build_key: str = ""
-    test_env: dict[str, str] = field(default_factory=dict)  # your PYTORCH_TEST_*
+    settings: str = ""  # a hash of the build's and of your PYTORCH_TEST_* variables
     subproc: set[str] = field(default_factory=set)
     history: times.History = field(default_factory=dict)
     seen: times.History = field(default_factory=dict)
+    # The tests of each file that runs whole, with none left out
+    whole: dict[str, list[str]] = field(default_factory=dict)
     hits: int = 0
-
-    def group(self, name: str, pool: str) -> str:
-        """Where the times of a file's tests are kept: by pool, build and test_env."""
-        settings = lineage.key(self.build_key, self.test_env)
-        return f"{times.digest(name)} {pool} {settings}"
 
     def record(self, shard: Shard, runs: Mapping[str, list[worker.Run]]) -> None:
         """Keep the times of a shard's tests that ran once, and passed or were skipped."""
         for name, ids in shard.tests.items():
-            group = self.group(name, shard.pool)
-            tests = self.seen.setdefault(group, (time.time(), {}))[1]
             for nid in ids:
                 if len(tried := runs.get(nid, ())) == 1:
                     outcome, ms = tried[0]["outcome"], tried[0]["ms"]
                     if ms and outcome in ("passed", "skipped"):
                         ms = ms if outcome == "passed" else -ms
-                        tests[times.digest(nid)] = ms
+                        self.seen.setdefault(name, {})[nid.partition("::")[2]] = ms
 
-    def save(self) -> None:
-        # A storage outage must not block a completed test run.
-        thread = threading.Thread(target=times.save, args=(self.machine, self.seen))
-        thread.daemon = True
-        thread.start()
-        thread.join(timeout=10)
+    def full(self, verdicts: Mapping[str, tuple[str, str]]) -> times.History:
+        """The times of the files that ran whole, to the last test: others go by them."""
+        ended = {nid for nid, (outcome, _) in verdicts.items() if outcome != "not_run"}
+        done = [name for name, ids in self.whole.items() if ended.issuperset(ids)]
+        return {name: self.seen[name] for name in done if name in self.seen}
 
 
 @dataclass
@@ -673,7 +666,7 @@ def _ci_times(files: Collection[str]) -> dict[bool, dict[str, float]]:
 
 
 def _prefetch(
-    timings: RunTimes, files: Collection[str] = (), *, gpu: bool = False
+    timings: RunTimes, loading: times.Loading, files: Collection[str], gpu: bool
 ) -> Callable[[], dict[str, float]]:
     """Overlap shared storage with collection. Never change estimates mid-plan."""
     ci: dict[str, float] = {}
@@ -682,18 +675,10 @@ def _prefetch(
         nonlocal ci
         ci = _ci_times(files)[gpu]
 
-    def fetch() -> None:
-        found.append(times.load(timings.machine))
-
-    found: list[times.History] = []
-    thread = threading.Thread(target=fetch, name="ramjet-prefetch", daemon=True)
-    thread.start()
-    if files:
-        threading.Thread(target=fetch_ci, name="ramjet-prefetch", daemon=True).start()
+    threading.Thread(target=fetch_ci, name="ramjet-prefetch", daemon=True).start()
 
     def finish() -> dict[str, float]:
-        thread.join(5)
-        timings.history = found[0] if found else {}
+        timings.history = loading.end(5)
         return ci
 
     return finish
@@ -713,29 +698,27 @@ def timed(
         chosen, name, ids = result.selection, result.name, result.ids
         if not ids:
             continue
-        pool = timings.group(name, "pool")
-        solo = timings.group(name, "solo")
-        past = {g: timings.history.get(g, (0, {}))[1] for g in (pool, solo)}
+        past = timings.history.get(name, {})
         isolated = result.alone is not False
-        groups = [solo if isolated or nid in result.serial else pool for nid in ids]
+        pools = ["solo" if isolated or nid in result.serial else "pool" for nid in ids]
         seconds: list[float | None] = []
-        known: dict[str, list[float]] = {pool: [], solo: []}
+        known: dict[str, list[float]] = {"pool": [], "solo": []}
         missing: Counter[str] = Counter()
-        for nid, group in zip(ids, groups):
-            ms = past[group].get(times.digest(nid))
+        for nid, pool in zip(ids, pools):
+            ms = past.get(nid.partition("::")[2])
             seconds.append(None if ms is None else abs(ms) / 1000)
             if ms is None:
-                missing[group] += 1
+                missing[pool] += 1
             elif ms > 0:
                 same += 1
-                known[group].append(ms / 1000)
+                known[pool].append(ms / 1000)
             else:  # skipped, which says nothing of the file's other tests
                 skips += 1
-        # A focused run of a handful of slow cases can badly overprice a whole file.
-        medians = {
-            group: statistics.median(samples)
-            for group, samples in known.items()
-            if len(samples) >= max(MIN_FILE_SAMPLES, missing[group])
+        # A test without a time gets the mean of the others, if most of them have one
+        means = {
+            pool: statistics.fmean(samples)
+            for pool, samples in known.items()
+            if len(samples) >= max(MIN_FILE_SAMPLES, missing[pool])
         }
         # A cold compiler file can take hours. For a partial selection, bound
         # the whole-file estimate by the work expected for the selected count.
@@ -750,10 +733,10 @@ def timed(
                 guess = min(guess, fallback)
         extra = max(START_SECONDS, result.start) if name in timings.subproc else 0.0
         tests = []
-        for nid, group, value in zip(ids, groups, seconds):
+        for nid, pool, value in zip(ids, pools, seconds):
             if value is None:
-                if group in medians:
-                    value = medians[group]
+                if pool in means:
+                    value = means[pool]
                     inferred += 1
                 else:
                     value = guess
@@ -762,7 +745,7 @@ def timed(
         estimates[chosen.id] = tests
     timings.hits += same
     log.debug(
-        "Modal timings for %s: %d exact, %d file median, %d cold, %d prior skips",
+        "Modal timings for %s: %d exact, %d file mean, %d cold, %d prior skips",
         timings.machine,
         same,
         inferred,
@@ -1680,16 +1663,21 @@ def run_tests(
             count(n_direct, "test"),
             count(len(direct), "file"),
         )
-    procs = at_once(resources) if to_collect else 1
+    busy = at_once(resources)
+    procs = busy if to_collect else 1
     threads = max(resources.cpu // procs, THREADS)
     device = "cpu"
     if gpu := resources.gpu:
         device = f"{GPUS[gpu_name(gpu)].rate_name}x{gpu_count(gpu)}"
-    size = f"c{resources.cpu}-m{resources.memory}-p{procs}-t{threads}"
+    # A test that you name goes by the runs of its whole file, though it runs by itself
+    each = max(resources.cpu // busy, THREADS)
+    size = f"c{resources.cpu}-m{resources.memory}-p{busy}-t{each}"
     settings = {k: v for k, v in env.items() if k.startswith("PYTORCH_TEST_")}
     # It leaves tests out, and the others take as long as without it
     settings.pop("PYTORCH_TEST_EXCLUDE_HW_CLASSIFICATION", None)
-    timings = run.timings = RunTimes(f"{device}-{size}", build_key, settings)
+    key = lineage.key(build_key, settings)
+    timings = run.timings = RunTimes(f"{device}-{size}", key)
+    names = {selection.name for selection in chosen}
     # None sizes the fleet automatically and 0 is unbounded, as on the command line
     auto, cap = max_containers is None, max_containers or None
     with contextlib.ExitStack() as stack:
@@ -1704,15 +1692,16 @@ def run_tests(
             # completely (and skip booting Modal altogether for --list)
             # Only single-test files cannot benefit from splitting.
             if listing or any(len(result.ids) > 1 for result in direct):
-                _prefetch(timings)()
+                timings.history = times.Loading(timings.machine, key, names).end(5)
             shards, _ = plan(direct, resources, 1, cap, timings, auto=False, rate=rate)
             listed: list[CollectionResult] = []
             planned = direct
         else:
-            files = [selection.name for selection in to_collect]
             finish = (run.ci_seconds or {}).copy
             if run.history is None:
-                finish = _prefetch(timings, files, gpu=bool(resources.gpu))
+                loading = times.Loading(timings.machine, key, names)
+                stack.callback(loading.end, 0)
+                finish = _prefetch(timings, loading, names, bool(resources.gpu))
             else:
                 timings.history = run.history
             workers = boot(procs, cap)
@@ -1725,7 +1714,7 @@ def run_tests(
             stack.enter_context(progress.polled(meter.look))
             # Single-batch collection runs on the main pool so the warm container
             # immediately serves the first shards with zero extra cold-start wait
-            few = len(set(files)) <= worker.CALL_FILES
+            few = len({s.name for s in to_collect}) <= worker.CALL_FILES
             collectors = workers.pool if few else workers.collector
             found = gather(collectors, resources, to_collect, pytest_args, meter)
             ci_seconds = finish()
@@ -1742,6 +1731,9 @@ def run_tests(
             for result in found:
                 whole = has.get(result.selection.whole, set())
                 result.ids = [nid for nid in result.ids if nid not in whole]
+            if not must_collect:  # which could leave out some of a file's tests
+                files = (r for r in found if not r.selection.targets)
+                timings.whole = {r.name: r.ids for r in files if r.ids}
             listed = found
             planned = [*found, *direct]
             shards, cap = plan(

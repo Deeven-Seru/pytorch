@@ -3,6 +3,7 @@
 """ramjet's rules, as tables: what no run in test_end_to_end.py gets to, or gets to
 slowly. EXPECTTEST_ACCEPT=1 writes the expected texts anew."""
 
+import asyncio
 import contextlib
 import gzip
 import io
@@ -111,11 +112,9 @@ def known(results: list[CollectionResult]) -> test.RunTimes:
     """The history that has the seconds of these files' tests."""
     timings = test.RunTimes("cpu")
     for result in results:
-        for pool in ("pool", "solo"):
-            group = timings.group(result.name, pool)
-            tests = zip(result.ids, result.seconds)  # type: ignore[attr-defined]
-            seen = {times.digest(nid): round(1000 * s) for nid, s in tests}
-            timings.history[group] = 0.0, seen
+        tests = zip(result.ids, result.seconds)  # type: ignore[attr-defined]
+        seen = {nid.partition("::")[2]: round(1000 * s) for nid, s in tests}
+        timings.history[result.name] = seen
     return timings
 
 
@@ -293,7 +292,7 @@ H100:8 9.0: 16 cores 64 GiB 11 at once; run 64 336""",
             names = *texts, "test_d", "test_e"
             some = [name for name in names if test.has_pytest_parametrize(name, tree)]
         self.assertEqual(some, ["test_a", "in/test_c", "test_d"])
-        for args in (["-k", "a"], ["-ka"], ["--deselect=a"], ["--lf"], ["-m", "slow"]):
+        for args in (["-k", "a"], ["-ka"], ["--deselect=a"], ["--lf"], ["-vm", "a"]):
             self.assertTrue(test.filters_tests(args), args)
         self.assertFalse(test.filters_tests(["-v", "--maxfail=1", "-x"]))
         for args, want in (
@@ -358,8 +357,13 @@ H100:8 9.0: 16 cores 64 GiB 11 at once; run 64 336""",
         runs["f::d"] = once("failed") + once("passed")
         timings = test.RunTimes("cpu")
         timings.record(test.Shard(tests={"f": [*runs]}), runs)
-        ((_, took),) = timings.seen.values()
-        self.assertEqual(took, {times.digest("f::a"): 7, times.digest("f::b"): -7})
+        self.assertEqual(timings.seen, {"f": {"a": 7, "b": -7}})
+        # Others go by a file that ran whole, once all of its tests have ended somehow
+        timings.whole = {"f": [*runs]}
+        ended = dict.fromkeys(runs, ("failed", ""))
+        self.assertEqual(timings.full(ended), timings.seen)
+        self.assertEqual(timings.full({**ended, "f::d": ("not_run", "")}), {})
+        self.assertEqual(timings.full({"f::a": ("passed", "")}), {})  # then a Ctrl-C
 
     def test_shard_errors(self) -> None:
         """What is wrong with a shard beside its tests, and why those without a run have
@@ -447,9 +451,9 @@ H100:8 9.0: 16 cores 64 GiB 11 at once; run 64 336""",
         self.assertEqual([len(some) for some in files], [16] * 6)  # each once
 
     def test_guesses(self) -> None:
-        """What a test should take: what it last took, what most of its file's tests take,
-        or what CI says of the file."""
-        times = [1.0, 2.0, 3.0, 4.0, 5.0, -9.0]  # the last one was skipped
+        """What a test should take: what it last took, what its file's other tests take, or
+        what CI says of the file."""
+        times = [1.0, 2.0, 3.0, 4.0, 10.0, -9.0]  # the last one was skipped
         result = listed("test_a", times, ci_seconds=60.0)
         history = known([result])
 
@@ -457,9 +461,9 @@ H100:8 9.0: 16 cores 64 GiB 11 at once; run 64 336""",
             asked = replace(listed("test_a", [1.0] * tests), **more)
             return [seconds for _, seconds in test.timed([asked], history)[0]]
 
-        # What is known, and the median of those that passed
-        self.assertEqual(guess(8), [*map(abs, times), 3.0, 3.0])
-        # Too few are known for a median
+        # What is known, and the mean of those that passed
+        self.assertEqual(guess(8), [*map(abs, times), 4.0, 4.0])
+        # Too few are known for a mean
         self.assertEqual(guess(13, ci_seconds=65.0)[6:], [5.0] * 7)
         history.history = {}
         self.assertEqual(guess(100, ci_seconds=500.0)[0], 5.0)
@@ -585,33 +589,84 @@ None: 608 s, 1 up, {(608, 1): 1, (408, 1): 5}
         }.items():
             self.assertEqual(test.split_cap(*args), caps, args)
 
-    def test_history_file(self) -> None:
-        """Runs add to one file of times, whatever is in it; what is old goes."""
-        now = time.time()
-        with mock.patch.dict("os.environ", LOCAL_MODAL=self.scratch()):
-            self.assertEqual(times.load("cpu"), {})
-            old = now - times.TTL - 9, {"a": 1}
-            times.save("cpu", {"old": old, "f": (now, {"a": 1})})
-            self.assertEqual(times.load("cpu"), {"f": (now, {"a": 1})})
-            times.save("cpu", {"f": (now, {"b": 2}), "g": (now, {"c": 3})})
-            with mock.patch.object(modal.Volume, "batch_upload") as upload:
-                times.save("cpu", {"f": (now + 9, {})})  # no test of it ran
-            upload.assert_not_called()
-            want = {"f": (now, {"a": 1, "b": 2}), "g": (now, {"c": 3})}
-            self.assertEqual(times.load("cpu"), want)
-            self.assertEqual(times.load("l4"), {})
-            path = modal.Volume(times.VOLUME).place / times.PATH.format("cpu")
-            want = {"f": (now, {"a": 1})}
-            for broken in (b"", b"{}", gzip.compress(b'{"f": [1, {"a": "x"}]}')):
-                path.write_bytes(broken)
-                self.assertEqual(times.load("cpu"), {})
-                times.save("cpu", want)
-                self.assertEqual(times.load("cpu"), want)
-            read = "read_file", mock.Mock(side_effect=OSError("no network"))
-            with mock.patch.object(modal.Volume, *read):
-                self.assertEqual(times.load("cpu"), {})
-                times.save("cpu", {"g": (now, {"a": 1})})  # what is there stays
-            self.assertEqual(times.load("cpu"), want)
+    def test_history_files(self) -> None:
+        """A run adds a file for each test file, with its own times, and changes none. Of a
+        test, the mean of the newest three files counts."""
+        now, real = [1.8e9], modal.Volume._listdir
+
+        async def far(volume: Any, path: str) -> Any:
+            if "test_b" in path:
+                raise OSError("no network")
+            await asyncio.sleep(9 if "test_c" in path else 0.2)
+            return await real(volume, path)
+
+        def save(seen: times.History) -> None:
+            now[0] += 1
+            times.save("cpu", "key", seen)
+
+        def load(machine: str = "cpu", settings: str = "key") -> times.History:
+            files = {"nn/test_a", "test_b", "test_c"}
+            loading = times.Loading(machine, settings, files)
+            history = loading.end(1)
+            self.assertTrue(loading.done.is_set())
+            return {file: tests for file, tests in history.items() if tests}
+
+        with (
+            mock.patch.dict("os.environ", LOCAL_MODAL=self.scratch()),
+            mock.patch.object(time, "time", lambda: now[0]),
+        ):
+            volume = modal.Volume(times.VOLUME)
+            self.assertEqual(load(), {})
+            save({"nn/test_a": {"T::test_1": 1}})
+            now[0] += times.TTL
+            self.assertEqual(load(), {})
+            for ms in (400, 10, 20, 60):
+                save({"nn/test_a": {"T::test_1": ms, "T::test_2": ms}})
+            self.assertEqual(load(), {"nn/test_a": {"T::test_1": 30, "T::test_2": 30}})
+            # Times are saved even if Modal doesn't say whose they are
+            tests = {"T::test_1": -3, "T::test_2": 40}
+            seen = dict.fromkeys(["nn/test_a", "test_b", "test_c"], tests)
+            with mock.patch.object(modal, "Workspace", None):
+                save(seen)
+            self.assertEqual(load(), seen)
+            self.assertEqual((load("l4"), load(settings="other")), ({}, {}))
+            save({"nn/test_a": {"T::test_1": 8, "T::test_3": -5}})
+            want = {"T::test_1": 34, "T::test_2": 50, "T::test_3": -5}  # 34 of 8 and 60
+            self.assertEqual(load()["nn/test_a"], want)
+            folder = Path(volume.place, times.FOLDER.format("cpu", "nn/test_a", "key"))
+            newest = max(folder.iterdir(), key=lambda path: path.stat().st_mtime)
+            self.assertExpectedInline(
+                gzip.decompress(newest.read_bytes()).decode(),
+                """\
+{
+ "user": {
+  "name": "someone",
+  "id": "us-1"
+ },
+ "saved": "2027-02-14T08:00:07Z",
+ "file": "nn/test_a",
+ "settings": "key",
+ "passed_ms": {
+  "T::test_1": 8
+ },
+ "skipped_ms": {
+  "T::test_3": 5
+ }
+}""",
+            )
+            # What can't be read is left out alone: another format, no network, too slow
+            now[0] += 1
+            another = io.BytesIO(gzip.compress(b'{"another": "format"}'))
+            volume.put_file(another, f"{folder}/another.json.gz")
+            want = {"T::test_1": 8, "T::test_2": 40, "T::test_3": -5}
+            with mock.patch.object(modal.Volume, "_listdir", far):
+                self.assertEqual(load(), {"nn/test_a": want})
+                # A Ctrl-C ends the load too
+                loading = times.Loading("cpu", "key", ["test_c"])
+                ctrl_c = [KeyboardInterrupt, None]
+                with mock.patch.object(loading.done, "wait", side_effect=ctrl_c):
+                    self.assertRaises(KeyboardInterrupt, loading.end, 9)
+                self.assertTrue(loading.done.wait(5))
 
     def scratch(self) -> str:
         place = tempfile.TemporaryDirectory()
@@ -932,7 +987,7 @@ git fetch -q | prev=$(git rev-parse HEAD) | ccache -z && | retry bash scripts/in
                 shard = test.Shard(tests={"all": ids})
                 ran = {"shard": 1, "container": "a", "seconds": 1.0, "cores": 1.0}
                 run = test.Run(progress.Meter(None, Decimal(1), last=(9.0, 0.0, 0)))
-                run.timings = test.RunTimes("cpu", seen={"g": (0.0, seen)})
+                run.timings = test.RunTimes("cpu", seen={"g": seen})
                 run.timings.hits = len(ids) if warm else 0
                 run.state = progress.Running(run.meter, [shard])
                 run.state.back.append({**ran, "processes": [{"runs": tries}]})

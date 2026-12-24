@@ -16,7 +16,7 @@ import subprocess
 import threading
 import time
 import uuid
-from collections.abc import Callable, Iterator
+from collections.abc import AsyncIterator, Callable, Iterator
 from decimal import Decimal
 from multiprocessing.managers import BaseManager
 from pathlib import Path
@@ -28,6 +28,7 @@ UPSTREAM = "https://github.com/pytorch/pytorch.git"
 Error = type("Error", (Exception,), {"__module__": "modal.exception"})
 NotFoundError = type("NotFoundError", (Error,), {"__module__": "modal.exception"})
 exception = SimpleNamespace(Error=Error, NotFoundError=NotFoundError)
+config = SimpleNamespace(config={"token_id": "ak-1"})
 
 
 def _place(object_id: str) -> Path:
@@ -109,22 +110,30 @@ class Queue:
 class Volume:
     def __init__(self, name: str) -> None:
         self.place = _place(name)
+        self.listdir = SimpleNamespace(aio=self._listdir)
+        self.read_file = SimpleNamespace(aio=self._read_file)
 
     from_name = classmethod(lambda cls, name, **options: cls(name))
 
-    def read_file(self, path: str) -> Iterator[bytes]:
+    async def _listdir(self, path: str) -> list[Any]:
+        if not (place := Path(self.place, path)).is_dir():
+            raise NotFoundError(path)
+        files = [(f"{path}/{f.name}", f.stat()) for f in sorted(place.iterdir())]
+        return [SimpleNamespace(path=name, mtime=int(s.st_mtime)) for name, s in files]
+
+    async def _read_file(self, path: str) -> AsyncIterator[bytes]:
         yield Path(self.place, path).read_bytes()
 
-    @contextlib.contextmanager
-    def batch_upload(self, force: bool = False) -> Iterator["Volume"]:
-        self.force = force
+    @contextlib.asynccontextmanager
+    async def batch_upload(self) -> AsyncIterator["Volume"]:
         yield self
 
     def put_file(self, file: Any, path: str) -> None:
-        if Path(self.place, path).exists() and not self.force:
+        if (place := Path(self.place, path)).exists():
             raise FileExistsError(path)
-        Path(self.place, path).parent.mkdir(parents=True, exist_ok=True)
-        Path(self.place, path).write_bytes(file.read())
+        place.parent.mkdir(parents=True, exist_ok=True)
+        place.write_bytes(file.read())
+        os.utime(place, (time.time(), time.time()))  # which a test may have set
 
 
 class Workspace:
@@ -134,7 +143,15 @@ class Workspace:
         rates = {f"{name}_sandbox": price for name, price in named.items()}
         rates |= {**named, "gpu_hour_cost_l4": "0.8", "gpu_hour_cost_t4": "0.6"}
         rates = {name: Decimal(price) for name, price in rates.items()}
-        return SimpleNamespace(billing=SimpleNamespace(rates=lambda: rates))
+        who = {"token_id": "ak-1", "username": "someone", "user_id": "us-1"}
+
+        async def tokens() -> list[Any]:
+            return [SimpleNamespace(**who), SimpleNamespace(token_id="ak-2")]
+
+        return SimpleNamespace(
+            billing=SimpleNamespace(rates=lambda: rates),
+            member_tokens=SimpleNamespace(list=SimpleNamespace(aio=tokens)),
+        )
 
 
 class Sandbox:

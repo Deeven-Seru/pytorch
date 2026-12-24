@@ -1012,7 +1012,8 @@ if "--collect-only" in sys.argv:
             process = Path("/proc", left.read_text(), "cmdline")
             self.assertFalse(process.exists() and process.read_text())
         """
-        place = self.place({"test/test_slow.py": script("TestSlow", tests, starts)})
+        slow = script("TestSlow", tests, starts)
+        place = self.place({"test/test_slow.py": slow, "test/test_small.py": SMALL})
 
         def estimate(*options: str, **env: str) -> int:
             place.ramjet(*options, "test", "--list", "test/test_slow.py", **env)
@@ -1027,9 +1028,11 @@ if "--collect-only" in sys.argv:
             r"2 passed",
         ):
             self.assertTrue(re.search(row, shown), row)
-        kept = place.where.rglob("ramjet-timings/**/*.json.gz")
-        said = b"".join(gzip.decompress(path.read_bytes()) for path in kept)
-        self.assertTrue(said and b"test_" not in said, said)  # others can read it
+        (kept,) = place.where.rglob("ramjet-timings/**/*.json.gz")
+        saved = json.loads(gzip.decompress(kept.read_bytes()))
+        self.assertEqual(saved["user"], {"name": "someone", "id": "us-1"})
+        passed = [*saved["passed_ms"]]
+        self.assertEqual(passed, ["TestSlow::test_a", "TestSlow::test_b"])
         place.ramjet("test", "test/test_slow.py", "--", "--setup-only")
         self.assertEqual(place.document["outcomes"]["skipped"], 2)  # pytest calls none
         self.assertLess(first + 1, estimate())
@@ -1037,6 +1040,16 @@ if "--collect-only" in sys.argv:
         self.assertLess(first + 1, estimate(**without))  # as in a directory on a GPU
         self.assertEqual(first, estimate("--cpu", "4"))
         self.assertEqual(first, estimate(PYTORCH_TEST_WITH_SLOW="1"))
+        # So does a test that you name, alone and beside a file, which is listed
+        small, named = "test/test_small.py", "test/test_slow.py::TestSlow::test_a"
+        for paths in ([named], [small, named]):
+            place.ramjet("test", "--list", *paths)
+            self.assertLess(first + 1, place.document["estimate"]["seconds"])
+        # A run of a class adds nothing, nor does one with a filter
+        for some in ([f"{small}::TestSmall"], [small, "--", "-vk", "TestSmall"]):
+            place.ramjet("test", *some)
+            self.assertEqual(place.document["outcomes"]["passed"], 2)
+        self.assertEqual([*place.where.rglob("ramjet-timings/**/*.json.gz")], [kept])
 
     def test_hang(self) -> None:
         """A test that hangs is ended, and so is a file that never does, or never starts."""
@@ -1180,33 +1193,30 @@ exit 1
         """Ctrl-C ends a run with what is known by then, and a command with all that it
         started."""
         place = self.place({"test/test_long.py": LONG, "test/test_small.py": SMALL})
-        names = (
-            "test/test_long.py::TestLong::test_long",
-            "test/test_small.py::TestSmall::test_a",
-        )
+        names = "test/test_long.py::TestLong::test_long", "test/test_small.py"
         said = place.ramjet("test", *names, stop="tmp/*/*/test-*/shard-*.log")
         self.assertExpectedInline(
             said,
             """\
-$ ramjet test test/test_long.py::TestLong::test_long test/test_small.py::TestSmall::test_a
+$ ramjet test test/test_long.py::TestLong::test_long test/test_small.py
 warn building cold pytorch: no build image for this build config
 info builder: saving the build image
-warn stopped by Ctrl-C: 1 of 2 tests did not run
-info ~$<n> for 1 test in <t>:
-                      1 passed
+warn stopped by Ctrl-C: 1 of 3 tests did not run
+info ~$<n> for 2 tests in <t>:
+                      2 passed
                  Logs .../run
                 Modal https://modal.example/ap-1
 exit_code: 130
-tests: 1
+tests: 2
 seconds: <n>
-outcomes: {"passed": 1}
+outcomes: {"passed": 2}
 logs: ".../run"
 modal: "https://modal.example/ap-1"
 exit 130
 """,
         )
-        kept = place.where.rglob("ramjet-timings/**/*.json.gz")
-        self.assertTrue([*kept])  # the time of the test that ended
+        (kept,) = place.where.rglob("ramjet-timings/**/*.json.gz")
+        self.assertIn("/test_small/", str(kept))  # the file that was done
         waits = "bash", "-c", "trap 'echo stopped' INT; touch began; sleep 60"
         said = place.ramjet("run", *waits, stop="modal/sb-*/root/pytorch/began")
         self.assertIn("\nstopped\n", said)
