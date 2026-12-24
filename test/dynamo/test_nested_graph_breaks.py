@@ -1969,6 +1969,49 @@ class NestedGraphBreakTests(torch._dynamo.test_case.TestCase):
         # With suppression, the break propagates to the parent, producing more.
         self.assertGreater(cnts.frame_count, 2)
 
+    @torch._dynamo.config.patch(nested_graph_breaks=True)
+    @parametrize("module_cls", ["ConvBn2d", "ConvBnReLU2d"])
+    def test_qat_fused_conv_ngb_suppressed(self, module_cls):
+        """QAT fused ConvBn bodies should stay eager under NGB."""
+        from torch.ao.nn.intrinsic.qat.modules.conv_fused import (
+            ConvBn2d,
+            ConvBnReLU2d,
+        )
+        from torch.ao.quantization import get_default_qat_qconfig
+
+        conv_cls = {"ConvBn2d": ConvBn2d, "ConvBnReLU2d": ConvBnReLU2d}[module_cls]
+        conv = conv_cls(
+            3,
+            4,
+            3,
+            padding=1,
+            qconfig=get_default_qat_qconfig("fbgemm"),
+        ).eval()
+        recorder = torch._dynamo.testing.EagerAndRecordGraphs()
+
+        def fn(x):
+            return conv(x) + 1
+
+        x = torch.randn(1, 3, 8, 8)
+        compiled = torch.compile(fn, backend=recorder)
+        with torch.no_grad():
+            self.assertEqual(compiled(x), fn(x))
+
+        targets = [
+            node.target
+            for graph in recorder.graphs
+            for node in graph.graph.nodes
+            if node.op in ("call_function", "call_method", "call_module")
+        ]
+        # The fake-quant graph break inside the QAT ConvBn body must not resume
+        # as a nested compiled graph; conv/bn/relu stay eager while the outer
+        # pointwise op is still captured.
+        self.assertFalse(
+            any("conv2d" in str(t) or "batch_norm" in str(t) for t in targets),
+            targets,
+        )
+        self.assertIn(operator.add, targets)
+
     def test_ngb_with_unhashable_qualname(self):
         class UnhashableQualname(str):
             __slots__ = ()

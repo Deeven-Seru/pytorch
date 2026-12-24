@@ -3627,6 +3627,7 @@ MOD_INLINELIST = [
     "torch._tensor",
     "torch.amp.autocast_mode",
     "torch.ao.nn",
+    "torch.ao.nn.intrinsic.qat.modules.conv_fused",
     "torch.ao.quantization.fx._decomposed",
     "torch.autograd.function",
     "torch.backends.cuda",
@@ -3670,7 +3671,14 @@ if torch.distributed.is_available():
 # Modules in MOD_INLINELIST where nested graph breaks should be suppressed.
 # These are large internal modules that are inlined for correctness but whose
 # internal operations are not worth compiling as separate NGB subgraphs.
-NGB_SUPPRESS_MODULES: set[str] = set()
+#
+# QAT fused ConvBn modules call a Dynamo-skipped fake-quant function. Under NGB,
+# resuming the ConvBn frame would compile its scaled-weight conv/batch-norm body
+# into separate Inductor graphs, changing low-precision numerics vs eager.
+# Suppress NGB here to keep the body eager, matching pre-NGB behavior.
+NGB_SUPPRESS_MODULES: set[str] = {
+    "torch.ao.nn.intrinsic.qat.modules.conv_fused",
+}
 
 # NGB-only module/qualname matching avoids importing test-only modules.
 NGB_SUPPRESS_FUNCTION_NAMES: dict[str, set[str]] = {
